@@ -1,0 +1,57 @@
+# disk-guard 核对 API 的 Compose 编排。
+#
+# 启动主服务（在备份机上，需要看到宿主 /sys 与 /dev/disk/by-path，
+# 并通过 /host/proc 读取指定进程的 mountinfo）：
+#   docker compose up --build -d disk-guard
+#   curl http://127.0.0.1:8080/api/v1/slots
+#
+# 运行自带“多层映射 + 换盘交错”可调用样例（无需特权块设备，使用合成夹具）：
+#   docker compose --profile demo up --build demo
+#   或：docker compose --profile demo run --rm demo
+services:
+  disk-guard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: disk-guard:latest
+    container_name: disk-guard-api
+    ports:
+      - "8080:8080"
+    environment:
+      # 容器内路径 -> 下面的宿主只读挂载
+      SYSFS_ROOT: /sys
+      PROC_ROOT: /host/proc
+      DEV_DISK_ROOT: /host/dev/disk
+      STATE_DIR: /var/lib/disk-guard
+      DEFAULT_TARGET_PID: "1"
+    volumes:
+      # 宿主 sysfs：追查整盘/分区/holders/dm 关系
+      - /sys:/sys:ro
+      # 宿主 by-path 盘槽（整个 /dev/disk，含 by-path/by-id）
+      - /dev/disk:/host/dev/disk:ro
+      # 宿主 proc：读取 <指定PID>/mountinfo 与 <PID>/ns/mnt 身份
+      - /proc:/host/proc:ro
+      # 上次核对结果持久化
+      - dg-state:/var/lib/disk-guard
+    # 读取宿主进程 mountinfo 通常需要 root；如坚持非 root，可删除下面这行，
+    # 并确保目标进程的 mountinfo 对容器用户可读（多数发行版为 0444）。
+    user: "0:0"
+    restart: unless-stopped
+
+  # 可调用样例服务：自带合成多层映射与换盘交错，跑完即退出（0=断言全过）。
+  demo:
+    profiles: ["demo"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: disk-guard:latest
+    container_name: disk-guard-demo
+    command: ["python", "examples/run_demo.py"]
+    environment:
+      DEMO_ROOT: /tmp/disk-guard-demo
+      DEMO_PORT: "8099"
+      PYTHONIOENCODING: "utf-8"
+    restart: "no"
+
+volumes:
+  dg-state:
