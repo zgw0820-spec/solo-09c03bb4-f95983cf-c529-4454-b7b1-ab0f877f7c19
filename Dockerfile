@@ -15,11 +15,12 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY app /app/app
 COPY examples /app/examples
 
-# 状态目录（上次核对结果），compose 中挂载命名卷
-RUN mkdir -p /var/lib/disk-guard && \
+# 状态目录（上次核对结果、发布日志），compose 中挂载命名卷
+# 备份目录（归档发布默认 ARCHIVE_ROOTS），compose 中挂载 dg-backups 卷
+RUN mkdir -p /var/lib/disk-guard /srv/backup && \
     groupadd --system diskguard && \
     useradd --system --gid diskguard --home /var/lib/disk-guard diskguard && \
-    chown -R diskguard:diskguard /var/lib/disk-guard
+    chown -R diskguard:diskguard /var/lib/disk-guard /srv/backup
 
 EXPOSE 8080
 

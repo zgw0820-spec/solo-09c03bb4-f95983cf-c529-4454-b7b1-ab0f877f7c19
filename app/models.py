@@ -203,3 +203,69 @@ class HealthResponse(BaseModel):
     roots: dict[str, str]
     state_dir: str
     state_writable: bool
+
+
+# ------------------------------------------------------------- 归档发布
+class PublishPreflightRequest(BaseModel):
+    slot: str = Field(..., min_length=1, max_length=256, description="/dev/disk/by-path 下的盘槽名")
+    pid: int | None = Field(default=None, ge=1, le=4_194_304, description="目标进程 PID；省略取服务默认")
+    target_dir: str = Field(..., min_length=1, max_length=4096, description="备份盘上的挂载点目录（绝对路径）")
+    filename: str | None = Field(default=None, max_length=255, description="可选：同时校验文件名")
+
+    @field_validator("slot")
+    @classmethod
+    def _validate_slot(cls, value: str) -> str:
+        from .errors import SlotInvalidError
+        from .sysfs import SystemView
+
+        try:
+            return SystemView.validate_slot_name(value)
+        except SlotInvalidError as exc:
+            raise ValueError(exc.message) from exc
+
+    @field_validator("filename")
+    @classmethod
+    def _validate_filename(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from .errors import FilenameInvalidError
+        from .publisher import validate_filename
+
+        try:
+            return validate_filename(value)
+        except FilenameInvalidError as exc:
+            raise ValueError(exc.message) from exc
+
+
+class PublishTargetEntry(BaseModel):
+    mount_point: str
+    major_minor: str
+    node_name: str
+    node_kind: str
+    mount_id: int
+    fstype: str
+    source: str
+    within_archive_roots: bool
+
+
+class PublishPreflightResponse(BaseModel):
+    service: str = "disk-guard"
+    version: str = __version__
+    checked_at: str
+    slot: str
+    pid: int
+    target_dir: str | None = None
+    filename: str | None = None
+    admitted: bool
+    mount: dict[str, Any] | None = None
+    allowed_devices: list[dict[str, Any]] = []
+    disk: dict[str, Any] | None = None
+    candidate_targets: list[PublishTargetEntry] = []
+    message_zh: str
+
+
+class PublishResultResponse(BaseModel):
+    service: str = "disk-guard"
+    version: str = __version__
+    published_at: str
+    result: dict[str, Any]

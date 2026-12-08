@@ -1,13 +1,16 @@
-# disk-guard 核对 API 的 Compose 编排。
+# disk-guard 核对 + 归档发布 API 的 Compose 编排。
 #
 # 启动主服务（在备份机上，需要看到宿主 /sys 与 /dev/disk/by-path，
-# 并通过 /host/proc 读取指定进程的 mountinfo）：
+# 并通过 /host/proc 读取指定进程的 mountinfo；备份盘挂载点通过
+# dg-backups 卷或宿主目录接入容器）：
 #   docker compose up --build -d disk-guard
 #   curl http://127.0.0.1:8080/api/v1/slots
 #
 # 运行自带“多层映射 + 换盘交错”可调用样例（无需特权块设备，使用合成夹具）：
 #   docker compose --profile demo up --build demo
-#   或：docker compose --profile demo run --rm demo
+#
+# 运行“归档发布：正常发布 + 传输中换挂”可调用样例：
+#   docker compose --profile demo up --build demo-publish
 services:
   disk-guard:
     build:
@@ -24,6 +27,13 @@ services:
       DEV_DISK_ROOT: /host/dev/disk
       STATE_DIR: /var/lib/disk-guard
       DEFAULT_TARGET_PID: "1"
+      # 归档发布允许的目标目录根（冒号分隔）。请按备份机实际挂载点修改，
+      # 或把宿主备份目录挂到该路径（见下方 dg-backups 卷）。
+      ARCHIVE_ROOTS: /srv/backup
+      PUBLISH_CHUNK_SIZE: "8388608"          # 8 MiB 分块，内存占用有界
+      PUBLISH_RECHECK_INTERVAL_BYTES: "67108864"  # 每 64 MiB 周期复核一次
+      PUBLISH_MAX_BYTES: "1099511627776"     # 单文件上限 1 TiB
+      PUBLISH_ENFORCE_STAGING_DEV: "true"    # 生产强制暂存落在接单挂载设备上
     volumes:
       # 宿主 sysfs：追查整盘/分区/holders/dm 关系
       - /sys:/sys:ro
@@ -31,8 +41,12 @@ services:
       - /dev/disk:/host/dev/disk:ro
       # 宿主 proc：读取 <指定PID>/mountinfo 与 <PID>/ns/mnt 身份
       - /proc:/host/proc:ro
-      # 上次核对结果持久化
+      # 上次核对结果与发布日志持久化
       - dg-state:/var/lib/disk-guard
+      # 备份盘挂载点：生产中这里应是“所选整盘或其直接分区”的真实挂载。
+      # 演示/验收时可用命名卷；上线时建议改为宿主挂载点，例如
+      #   - /srv/backup:/srv/backup
+      - dg-backups:/srv/backup
     # 读取宿主进程 mountinfo 通常需要 root；如坚持非 root，可删除下面这行，
     # 并确保目标进程的 mountinfo 对容器用户可读（多数发行版为 0444）。
     user: "0:0"
@@ -53,5 +67,21 @@ services:
       PYTHONIOENCODING: "utf-8"
     restart: "no"
 
+  # 归档发布样例：真实 HTTP 流式发布 + 传输中同设备号/异设备换挂退回。
+  demo-publish:
+    profiles: ["demo"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: disk-guard:latest
+    container_name: disk-guard-demo-publish
+    command: ["python", "examples/run_publish_demo.py"]
+    environment:
+      DEMO_ROOT: /tmp/disk-guard-publish-demo
+      DEMO_PORT: "8098"
+      PYTHONIOENCODING: "utf-8"
+    restart: "no"
+
 volumes:
   dg-state:
+  dg-backups:

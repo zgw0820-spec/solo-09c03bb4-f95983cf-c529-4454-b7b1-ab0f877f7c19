@@ -39,3 +39,29 @@ class ProcessMountInfoUnavailable(DiskGuardError):
 class NoLastResultError(DiskGuardError):
     code = "no_last_result"
     status_code = 409
+
+
+class FilenameInvalidError(DiskGuardError):
+    code = "invalid_filename"
+    status_code = 400
+
+
+class PublishTargetError(DiskGuardError):
+    """目标目录/体积/校验和等接单或发布前置条件不满足。"""
+
+    code = "publish_target_rejected"
+    status_code = 409
+
+
+class MountChangedError(DiskGuardError):
+    """传输期间盘或挂载身份发生变化（含同设备号重挂），发布退回。"""
+
+    code = "mount_changed"
+    status_code = 409
+
+
+class PublishConfinementError(DiskGuardError):
+    """写入试图越出接单时确认的挂载，或发布冲突/替换失败。"""
+
+    code = "publish_confinement_violation"
+    status_code = 409

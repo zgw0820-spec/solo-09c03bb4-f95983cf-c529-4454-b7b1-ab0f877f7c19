@@ -1,7 +1,8 @@
-# disk-guard —— 备份机退盘前占用核对 API
+# disk-guard —— 备份机退盘前占用核对 + 归档发布 API
 
 值班员在备份机退盘前，需要找出**还占用该盘的挂载与设备映射**。本项目用 FastAPI
-提供只读核对接口：
+提供只读核对接口，并在同一服务内提供**归档发布接口**（大文件流式落盘、写入
+限定在接单确认的挂载、发布前重查盘与挂载身份、原子替换旧备份）：
 
 - 按 `/dev/disk/by-path/<槽位名>` 选盘槽（槽位与物理盘位/PCI 路径对应，比 `/dev/sdX` 稳定）；
 - 从 **sysfs** 追查整盘 → 分区 → 多层 `holders`（dm-crypt / LVM / md / loop 等任意层数）；
@@ -13,10 +14,16 @@
 - `POST /api/v1/recheck` 凭上次结果复核时**始终重新取数**并与基线对照；若盘已更换
   （解析到的块设备/diskseq/链接目标变化），返回 `review.disk_replaced=true` 并提示
   **重新选盘**；
-- 提供 Docker Compose 编排，以及自带**多层映射 + 换盘交错**的可调用样例
-  （合成 sysfs/proc 夹具 + 真实 HTTP 调用 + 35 条断言）。
+- **归档发布**：`PUT /api/v1/publish` 按流接收大文件（分块直写暂存，内存占用不随
+  文件大小增长）；接单时用盘槽拓扑 + 服务 mountinfo 确认目标目录是所选整盘或其
+  直接分区的挂载点；传输中周期复核、发布前权威复核盘与挂载身份（**设备号没变的
+  重挂同样退回**）；新文件收齐后 `os.replace` 一次原子替换同名旧备份，传输期间旧
+  备份照常可读；断线/写盘失败/复核不通过时清理本次暂存、保留旧备份；
+- 提供 Docker Compose 编排，以及自带**多层映射 + 换盘交错**与**归档发布 + 传输中
+  换挂**的可调用样例（合成 sysfs/proc 夹具 + 真实 HTTP 调用）。
 
-> 本服务只做核对与报告，不执行 `umount`、`dmsetup remove`、`losetup -d` 等变更操作。
+> 核对接口只做核对与报告，不执行 `umount`、`dmsetup remove`、`losetup -d` 等变更操作；
+> 归档发布接口的全部写入只发生在接单确认的挂载目录内的暂存文件与最终原子替换。
 
 ---
 
@@ -32,9 +39,10 @@
 | 未挂载设备映射也算阻塞 | 凡 `kind ∈ {device_mapper, md_raid, loop}` 的活动 sysfs 层一律为阻塞项，原因码 `active_mapping_unmounted`；被上层 holder 持有的下层分区/盘以 `claimed_by_holder` 列出 |
 | 采集前后三类身份变化 → 待重查 | `app/fingerprint.py: capture_fingerprint/compare_fingerprints`；`collect_verification` 在追查前后各采一次，响应 `conclusion=stable|needs_recheck` + `drift.fields/reasons_zh` |
 | 凭上次结果复核须重新取数；盘换了提示重新选盘 | `app/state.py` 原子持久化每槽最近结果；`POST /api/v1/recheck` 永远调用 `collect_verification` 重新采集，再由 `build_review` 对照基线，盘更换时 `disk_replaced=true`、`prompt_zh` 要求重新选盘 |
-| Docker Compose 启动 | `Dockerfile` + `docker-compose.yml`（主服务挂载宿主 `/sys`、`/dev/disk`、`/proc`；`demo` profile 跑样例） |
+| Docker Compose 启动 | `Dockerfile` + `docker-compose.yml`（主服务挂载宿主 `/sys`、`/dev/disk`、`/proc` 与备份卷；`demo` / `demo-publish` profile 跑两类样例） |
 | 多层映射 + 换盘交错可调用样例 | `examples/fixture_builder.py`（场景 A/B 合成树）、`examples/run_demo.py`（拉起真实 uvicorn 子进程并走 HTTP 全流程）、`examples/call_api.sh`（curl 示例） |
-| 自测与交付说明 | `tests/`（24 个测试）、本 README“实测结果”与“未完成项” |
+| 归档发布：流式接收 + 挂载限定 + 换挂退回 + 原子替换 | `app/publisher.py` + `PUT /api/v1/publish`（见“5A. 归档发布 API”）；`examples/publish_fixture.py`、`examples/run_publish_demo.py` |
+| 自测与交付说明 | `tests/`（58 个测试）、本 README“实测结果”与“未完成项” |
 
 ### 阻塞判定规则
 
@@ -79,11 +87,25 @@ collector.collect_verification
 POST /api/v1/recheck
    └─ 读取上次记录仅作对照基线 → 同样调用 collect_verification 重新取数
       → collector.build_review（盘更换/映射变化/ns 变化/节点与挂载点差异）
+
+PUT /api/v1/publish（原始字节流，参数走 X-* 请求头）
+   └─ publisher.publish_stream
+      ├─ admit 接单确认
+      │   ├─ topology 取整盘 + 直接分区设备号集合
+      │   ├─ mountinfo 确认 target_dir 本身是该集合内设备的挂载点（记录 mount_id/root/fstype/source/options）
+      │   ├─ fingerprint 记录盘身份（链接/块名/设备号/diskseq/by-path 摘要/mnt ns）
+      │   └─ 仅在确认挂载目录下建 .disk-guard-staging/<file>.part（st_dev 校验）
+      ├─ Request.stream() 按 8 MiB 分块 → 直写暂存（内存不随文件大小增长）
+      │   └─ 每块校验暂存 st_dev；每 64 MiB 周期 recheck 盘+挂载身份
+      ├─ 收齐后最终权威 recheck（同设备号重挂/换盘/改挂点一律 MountChangedError）
+      ├─ 可选 SHA-256 校验
+      └─ os.replace 原子替换同名旧备份 + fsync 目录
+      （任一步失败：只清理本次 .part，旧备份保持可读）
 ```
 
 根路径均可通过环境变量重定向（`SYSFS_ROOT` / `PROC_ROOT` / `DEV_DISK_ROOT` /
-`STATE_DIR`），生产默认 `/sys`、`/proc`、`/dev/disk`；测试与样例用它指向合成夹具，
-因此在无特权块设备的容器里也能完整演练。
+`STATE_DIR` / `ARCHIVE_ROOTS`），生产默认 `/sys`、`/proc`、`/dev/disk`；
+测试与样例用它指向合成夹具，因此在无特权块设备的容器里也能完整演练。
 
 ---
 
@@ -92,23 +114,29 @@ POST /api/v1/recheck
 ```
 /workspace
 ├── app/                     # FastAPI 服务
-│   ├── main.py              # 路由、异常处理、应用工厂
-│   ├── config.py            # 环境变量配置
-│   ├── models.py            # Pydantic v2 模型
+│   ├── main.py              # 路由、异常处理、应用工厂（含发布路由）
+│   ├── config.py            # 环境变量配置（含 ARCHIVE_ROOTS/发布参数）
+│   ├── models.py            # Pydantic v2 模型（含发布请求/响应模型）
 │   ├── sysfs.py             # sysfs/proc/by-path 只读访问层
 │   ├── topology.py          # 整盘/分区/多层 holders 追溯
 │   ├── mountinfo.py         # mountinfo / swaps 解析
 │   ├── fingerprint.py       # 前后指纹与漂移判定
-│   ├── collector.py         # 编排、阻塞项构建、跨结果复核对照
+│   ├── collector.py         # 核对编排、阻塞项构建、跨结果复核对照
+│   ├── publisher.py         # 归档发布：接单确认/流式落盘/身份复核/原子替换
 │   ├── state.py             # 上次结果持久化
-│   └── errors.py            # 业务异常 → HTTP 状态
+│   └── errors.py            # 业务异常 → HTTP 状态（含发布类错误码）
 ├── examples/
 │   ├── fixture_builder.py   # 合成多层映射(A)/换盘(B)夹具（标准库）
-│   ├── run_demo.py          # 端到端可调用样例（真实 HTTP + 35 断言）
-│   └── call_api.sh          # 对运行中服务的 curl 调用示例
-├── tests/                   # pytest（24 个，含真实 /sys+/proc 冒烟）
+│   ├── publish_fixture.py   # 归档发布夹具（挂载点 + 同设备号/异设备换挂）
+│   ├── run_demo.py          # 核对端到端样例（真实 HTTP）
+│   ├── run_publish_demo.py  # 发布端到端样例（真实 HTTP + 传输中换挂）
+│   └── call_api.sh          # 对运行中服务的 curl 调用示例（含发布）
+├── tests/
+│   ├── conftest.py          # 核对/发布两套合成夹具
+│   ├── test_publish.py      # 发布专项测试（34 个）
+│   └── ...                  # 解析/拓扑/漂移/API/换盘测试（24 个）
 ├── Dockerfile
-├── docker-compose.yml        # disk-guard 主服务 + demo profile
+├── docker-compose.yml        # disk-guard 主服务 + demo / demo-publish profile
 ├── requirements.txt / requirements-dev.txt
 ├── pytest.ini / Makefile / .dockerignore / .gitignore
 └── README.md
@@ -142,24 +170,30 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/recheck \
 Compose 主服务把宿主的 `/sys`（只读）、`/dev/disk`（只读，含 `by-path`/`by-id`）、
 `/proc`（只读挂到容器内 `/host/proc`）接入，并通过 `SYSFS_ROOT=/sys`、
 `PROC_ROOT=/host/proc`、`DEV_DISK_ROOT=/host/dev/disk` 指向它们；
-上次结果保存在命名卷 `dg-state`。容器以 root 运行（`user: "0:0"`）以便读取
+上次结果与发布日志保存在命名卷 `dg-state`，备份目录通过 `dg-backups` 卷挂到
+`/srv/backup`（即默认 `ARCHIVE_ROOTS`；上线时建议改为宿主备份盘挂载点，例如
+`/srv/backup:/srv/backup`，并保证它就是所选整盘或其直接分区的挂载点）。
+容器以 root 运行（`user: "0:0"`）以便读取
 任意宿主进程的 mountinfo；若目标 mountinfo 对容器用户可读，也可删掉该覆盖、
-使用镜像内置的非 root 用户 `diskguard`。
+使用镜像内置的非 root 用户 `diskguard`（注意同时调整 `/srv/backup` 与
+`/var/lib/disk-guard` 的属主）。
 
 > 若希望直接共享宿主 PID 命名空间，也可在服务里加 `pid: host` 并把
 > `PROC_ROOT` 改为 `/proc`（容器默认 /proc 即宿主进程视图）。
 
-### 4.2 运行“多层映射 + 换盘交错”样例（无需任何特权设备）
+### 4.2 运行可调用样例（无需任何特权设备）
 
 ```bash
 # 方式一：Compose 的 demo profile（容器内自建夹具并跑完整 HTTP 剧本）
-docker compose --profile demo run --rm demo
+docker compose --profile demo run --rm demo            # 多层映射 + 换盘交错
+docker compose --profile demo run --rm demo-publish    # 归档发布 + 传输中换挂
 # 或：docker compose --profile demo up --build demo
 
 # 方式二：本机 Python 环境
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
-python examples/run_demo.py          # 默认端口 8099，夹具在 /tmp/disk-guard-demo
+python examples/run_demo.py            # 默认端口 8099，夹具在 /tmp/disk-guard-demo
+python examples/run_publish_demo.py    # 默认端口 8098，夹具在 /tmp/disk-guard-publish-demo
 ```
 
 样例剧本（输出为中文逐阶段断言，结尾 `样例断言：35/35 通过`）：
@@ -190,6 +224,11 @@ SLOT=pci-0000:02:00.0-ata-2 PID=4242 ./examples/call_api.sh slots
 SLOT=... PID=4242 ./examples/call_api.sh verify
 SLOT=... PID=4242 ./examples/call_api.sh recheck
 ./examples/call_api.sh last
+
+# 归档发布（targets / preflight / 流式 PUT）
+SLOT=pci-0000:03:00.0-ata-1 ./examples/call_api.sh publish-targets
+SLOT=... TARGET_DIR=/srv/backup FILE=daily.tar.zst ./examples/call_api.sh publish-preflight
+SLOT=... TARGET_DIR=/srv/backup FILE=daily.tar.zst ./examples/call_api.sh publish
 ```
 
 ### 4.4 本地开发与测试
@@ -264,6 +303,87 @@ make run                         # 本地以默认 /sys /proc /dev/disk 启动
 
 ---
 
+## 5A. 归档发布 API（流式、挂载限定、原子替换）
+
+### 安全语义（与实现对照）
+
+| 需求 | 实现位置 |
+| --- | --- |
+| 请求带盘槽和文件名，大文件按流接收、内存不随大小增长 | `PUT /api/v1/publish`（`app/main.py`）+ `app/publisher.py: publish_stream`：`Request.stream()` 按 `PUBLISH_CHUNK_SIZE`（默认 8 MiB）分块，`open(..., buffering=0)` 直写暂存文件；从不整文件读入内存 |
+| 用盘槽信息 + 服务 mountinfo 确认目标目录是所选整盘或其直接分区的挂载点 | `Publisher.confirm_mount`：`trace_topology` 取整盘 + 直接分区设备号集合，mountinfo 按挂载点最长前缀匹配并要求目标目录**本身就是挂载点**，且其 `major:minor` 属于该集合 |
+| 全部写入限于接单时确认的挂载 | 暂存文件只建在确认挂载目录下的 `.disk-guard-staging/`；每块写盘后 `os.stat` 暂存文件的 `st_dev`，设备号越界即中止（`_assert_path_on_allowed_device`） |
+| 值班员趁旧盘在线换挂目录；发布前重查盘和挂载身份，设备号没变的重挂也退回 | `Publisher.recheck`：重采盘身份（链接目标/块名/设备号/diskseq/by-path 摘要/mnt ns）+ 挂载身份（`mount_id`、`parent_id`、`root`、`fstype`、`source`、options、设备号归属）；同设备号但任一挂载字段变化即 `mount_changed` 退回 |
+| 新文件收齐后才一次替换同名旧备份，传输期间旧备份照常可读 | 暂存为独立 `.part` 文件，全程不触碰正式文件；收齐 + 最终复核通过后 `os.replace` 同目录原子改名并 fsync 目录 |
+| 断线/写盘失败/复核不通过时清理本次暂存、保留旧备份 | 传输异常、`MountChangedError`、校验和不符、空文件、替换失败均走 `_cleanup_staging` 只删本次 `.part`；启动时 `cleanup_orphans` 清扫遗留暂存，正式备份不受影响 |
+| 文件名/目录不可穿越 | `validate_filename`（白名单 `[A-Za-z0-9._-]`、拒绝分隔符/保留名/超长名）；`_normalize_target_dir` 要求目标落在 `ARCHIVE_ROOTS` 之内 |
+
+### 接口
+
+- `GET /api/v1/publish/targets?slot=<槽>&pid=<PID>`：列出该盘槽整盘/直接分区在
+  目标 mountinfo 中的全部挂载点（含 `within_archive_roots` 标记）。
+- `POST /api/v1/publish/preflight`，JSON 体
+  `{"slot","pid?","target_dir","filename?"}`：只做接单确认不落盘，返回
+  `admitted`、挂载身份、允许设备集合与盘身份快照。
+- `PUT /api/v1/publish`：请求体为**原始字节流**
+  （`Content-Type: application/octet-stream`），参数走请求头：
+
+  | 请求头 | 说明 |
+  | --- | --- |
+  | `X-Slot` | `/dev/disk/by-path` 下的盘槽名（必填） |
+  | `X-Target-Dir` | 备份盘挂载点绝对路径，必须在 `ARCHIVE_ROOTS` 内（必填） |
+  | `X-Filename` | 单条目文件名，白名单字符（必填） |
+  | `X-Target-Pid` | mountinfo 来源 PID（可省，默认 `DEFAULT_TARGET_PID`） |
+  | `X-Content-SHA256` | 可选；提供则发布前校验内容摘要，不符即退回 |
+
+  成功 200 返回 `result.status=published`、字节数、摘要、是否替换旧文件、
+  挂载/盘身份与复核次数；失败 409 返回 `error.code`
+  （`mount_changed` / `publish_confinement_violation` /
+  `publish_target_rejected` / `publish_aborted`）及 `changes` 明细。
+
+### 复核节奏
+
+- **周期复核**：每写满 `PUBLISH_RECHECK_INTERVAL_BYTES`（默认 64 MiB）重查一次，
+  换挂能在传输中被及时发现，不必等整文件传完；
+- **每块落盘检查**：每块写完都核对暂存文件 `st_dev`，防符号链接掉包/bind 换挂；
+- **发布前权威复核**：收齐后、`os.replace` 前再做一次完整身份复核，是发布的最后闸门。
+
+### curl 示例
+
+```bash
+# 1) 看可发布挂载点
+curl -s "http://127.0.0.1:8080/api/v1/publish/targets?slot=pci-0000:03:00.0-ata-1&pid=1"
+
+# 2) 接单预检
+curl -s -X POST http://127.0.0.1:8080/api/v1/publish/preflight \
+  -H 'Content-Type: application/json' \
+  -d '{"slot":"pci-0000:03:00.0-ata-1","target_dir":"/srv/backup","filename":"daily.tar.zst"}'
+
+# 3) 流式发布（curl --data-binary 按流发送；服务端 8 MiB 分块落盘）
+SLOT=pci-0000:03:00.0-ata-1 TARGET_DIR=/srv/backup FILE=daily.tar.zst \
+  ./examples/call_api.sh publish
+```
+
+### 传输中换挂演示
+
+```bash
+# 合成夹具 + 真实 uvicorn 子进程 + 真实 HTTP：
+#   正常发布 → 同设备号重挂退回 → 异设备抢占挂载退回
+python examples/run_publish_demo.py     # 或 make demo-publish
+# Docker：docker compose --profile demo run --rm demo-publish
+```
+
+### 相关环境变量
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `ARCHIVE_ROOTS` | `/srv/backup` | 允许的目标目录根，冒号分隔；目标目录必须等于其一或位于其下 |
+| `PUBLISH_CHUNK_SIZE` | `8388608`（8 MiB） | 流式分块字节数，进程常驻内存上限只与它相关 |
+| `PUBLISH_RECHECK_INTERVAL_BYTES` | `67108864`（64 MiB） | 传输中周期身份复核间隔 |
+| `PUBLISH_MAX_BYTES` | `1099511627776`（1 TiB） | 单文件体积上限，0 表示不限 |
+| `PUBLISH_ENFORCE_STAGING_DEV` | `true` | 强制暂存文件 `st_dev` 属于接单设备集合；合成夹具测试时置 `false` |
+
+---
+
 ## 6. 关键语义说明
 
 - **为什么用 `major:minor` 关联挂载**：mountinfo 第 3 字段是挂载超块的内核设备号，
@@ -289,34 +409,45 @@ make run                         # 本地以默认 /sys /proc /dev/disk 启动
 开发环境为一个无 Docker CLI/daemon、非 root（uid 1000，`CapEff=0`）、
 无 `/dev/loop-control` 与 `/dev/mapper/control` 的 Linux 容器（内核 7.0.0）；
 宿主 `/sys`、`/proc` 只读可见。因系统 Python 3.11 无 pip/ensurepip 且受 PEP 668
-限制，在 `/tmp/dgvenv` 建虚拟环境并安装 fastapi 0.165.2 / pydantic 2.14.4 /
-uvicorn / httpx / pytest 9.2.0 / pyyaml 后执行：
+限制，先用 `get-pip.py` 在 `/tmp/dgvenv` 建虚拟环境并安装 fastapi 0.165.2 /
+pydantic 2.14.4 / uvicorn 0.56 / httpx 0.29 / pytest 9.2.0 / pyyaml 后执行：
 
-1. **单元/集成测试**：`PYTHONPATH=/workspace /tmp/dgvenv/bin/python -m pytest tests/ -q`
-   → **24 passed**。覆盖 mountinfo/swaps 解析（含 `\040` 转义、可选字段、坏行）、
-   多层拓扑关系与分类、A 场景阻塞项/挂载/swap 关联、错误码、API 全流程、
-   换盘交错 recheck、三类漂移（diskseq/槽位/ns）的确定性注入，以及
-   **真实 `/sys/class/block/sda` + `/proc/1/mountinfo` 只读冒烟**。
-2. **端到端样例**：`python examples/run_demo.py`（脚本自行拉起 uvicorn 子进程，
-   经真实 HTTP 调用）→ **样例断言：35/35 通过**，退出码 0；覆盖上述 A→复核→
-   换盘 B→recheck 报 `disk_replaced=true` 与“重新选盘”→新基线 verify→再复核
-   一致→diskseq 漂移待重查全链路。
-3. **真实宿主数据 HTTP 冒烟**：以 `SYSFS_ROOT=/sys PROC_ROOT=/proc`、
-   `DEV_DISK_ROOT=/tmp/dg-real/dev/disk`（内放 `smoke-pci-ata-1 -> ../../sda`）
-   启动 uvicorn，`POST /api/v1/verify {"slot":"smoke-pci-ata-1","pid":1}` 实测：
-   - 解析到真实 `sda`（`8:0`，diskseq=10），命名空间 `mnt:[4026532593]`，前后指纹无漂移；
-   - 追溯 `sda → sda1`；按 `8:1` 关联到 `/proc/1/mountinfo` 中 5 个挂载条目：
-     `/workspace`、`/etc/resolv.conf`、`/etc/hostname`、`/etc/hosts`、
-     `/home/node/.claude`（均为 `/dev/sda1` 上的 bind mount）；
-   - 回包 `verdict=blocked`，阻塞项 `sda1 [mounted]`；`/proc/swaps` 的
-     `nvme0n1p4` 因不在 sda 链路而正确地未计入。
-   - 同服务 `POST /api/v1/recheck` 返回 `disk_replaced=false`、提示与基线一致；
-     `examples/call_api.sh` 调用正常（`bash -n` 语法检查通过）。
-4. **工程校验**：`python -m compileall app examples tests` 通过；
-   `docker-compose.yml` 经 PyYAML 解析，含 `disk-guard`（4 个挂载、8080、
-   `user: "0:0"`）与 `demo`（profile `demo`）两个服务及 `dg-state` 卷；
-   默认根路径启动 `uvicorn app.main:app` 时 `/healthz`、`/api/v1/slots`
-   （by-path 不存在时 `available=false,count=0`）、`/docs`、OpenAPI 均正常。
+1. **单元/集成测试**：`PYTHONPATH=. /tmp/dgvenv/bin/python -m pytest tests/ -q`
+   → **58 passed**（原 24 个核对测试 + 新增 `test_publish.py` 34 个发布测试）。
+   发布测试覆盖：文件名白名单与路径穿越拒绝、接单设备集合（整盘+直接分区）、
+   非本盘挂载点/嵌套非挂载目录/越界归档根拒绝、流式写入与原子替换、**传输期间
+   旧备份持续可读**、100 MiB 上传的分块大小有界（内存不随文件增长）、SHA-256
+   不符/空文件/超体积/客户端断线的暂存清理与旧备份保留、**同设备号重挂**与
+   **异设备抢占挂载**的周期/最终复核退回、整盘更换退回、遗留暂存清扫、
+   HTTP 层 200/400/409/422 与同目标并发串行化。
+2. **端到端样例（核对）**：`python examples/run_demo.py`（真实 uvicorn 子进程 +
+   真实 HTTP）→ **样例断言：35/35 通过**，退出码 0。
+3. **端到端样例（发布）**：`python examples/run_publish_demo.py` →
+   **样例断言：18/18 通过**，退出码 0；覆盖 targets/preflight 接单确认 →
+   正常发布原子替换（含摘要校验、暂存清理）→ 传输到 512 KiB 时后台改写
+   mountinfo 模拟**同设备号 8:49 重挂**（mount_id/root/fstype/options 变化）
+   被 409 `mount_changed` 退回 → 恢复后再模拟目录被改挂到**异设备 8:81**
+   同样退回；两种失败下旧备份内容均原样保留、`.part` 暂存均无遗留。
+4. **真实 uvicorn 大文件流式冒烟**（合成夹具，`PUBLISH_CHUNK_SIZE=64KiB`、
+   复核间隔 256 KiB）：
+   - `curl --data-binary` 上传 **50 MiB** 随机载荷到 `PUT /api/v1/publish`：
+     200 `published`、`replaced_existing=true`、`bytes=52428800`、134 次周期
+     复核；落盘文件与源 `cmp` 一致、SHA-256 匹配；服务进程 **RSS 仅增加
+     约 420 KiB**（52340 → 52760 KiB），证实内存占用不随文件大小增长；
+   - `curl --limit-rate 100k --max-time 2` 中途断线：服务端日志记录
+     `transfer_failed:ClientDisconnect`，旧备份内容不变、暂存 `.part` 清零；
+   - 传输中从另一进程触发同设备号重挂：实测回包 409，`changes` 含
+     `mount.mount_id/mount.root/mount.fstype/mount.options`，旧备份保留；
+   - 生产模式（`PUBLISH_ENFORCE_STAGING_DEV=true`）下对真实临时目录接单：
+     `st_dev`（实测 `0:267`）不在合成允许集合 `8:48/8:49/8:50` 内，
+     `admit` 即抛 `publish_confinement_violation`，写入被挡在暂存创建之前；
+   - `/openapi.json` 含全部 9 条路由（含 `PUT /api/v1/publish` 及两个发布
+     辅助接口），`/docs` 可渲染；`call_api.sh` 通过 `bash -n` 语法检查。
+5. **工程校验**：`python -m compileall app examples tests` 通过；pyflakes 对
+   新增/修改文件无告警（仅剩基线文件原有的未用变量告警）；
+   `docker-compose.yml` 经 PyYAML 解析，含 `disk-guard`（`dg-state`/
+   `dg-backups` 两卷、`ARCHIVE_ROOTS` 等发布环境变量）、`demo`、`demo-publish`
+   三个服务。
 
 ---
 
@@ -347,4 +478,15 @@ uvicorn / httpx / pytest 9.2.0 / pyyaml 后执行：
 6. **不执行处置动作**：按需求只做核对与提示；卸载/拆映射仍由值班员按回包路径
    （建议顺序：先 umount 最上层挂载，再自上而下 `dmsetup remove`/关闭 crypt/
    停 md/ detach loop）在授权流程中执行。
-7. 本次未创建 git 提交（任务未要求）；所有交付文件位于 `/workspace` 工作树。
+7. **发布的换挂演练基于合成 mountinfo 夹具，未在真实块设备上 umount/mount**：
+   本沙箱无特权，无法做真实挂载切换；复核逻辑直接消费 mountinfo 的
+   `mount_id/root/fstype/source/options/major:minor` 与 sysfs 身份信号，
+   与真实 `/proc/<pid>/mountinfo` 字段语义一致，并用真实 `st_dev` 验证了
+   落盘设备限定。建议在备份机用真实备份盘做一次“发布中 umount 再挂载”演练。
+8. **合成夹具下关闭了 `st_dev` 强制**（`PUBLISH_ENFORCE_STAGING_DEV=false`）：
+   因为临时目录无法伪造内核设备号；生产 Compose 配置保持 `true`，每块写盘后
+   都会强制核对暂存文件所在文件系统设备号。
+9. **发布接口与核对接口同样无认证/鉴权与 TLS**（见第 5 条）：可写接口暴露面
+   更大，生产环境必须置于内网/反向代理之后并加访问控制；文件名白名单与
+   `ARCHIVE_ROOTS` 限定只解决路径穿越，不替代身份认证。
+10. 本次未创建 git 提交（任务未要求）；所有交付文件位于 `/workspace` 工作树。
